@@ -70,19 +70,16 @@ public:
 
     zenoh::ZResult result;
 
+#ifndef _MSC_VER
     // Check if shm is enabled.
-    bool shm_enabled = false;
-    {
-      std::string shm_enabled_val = config.value().get(Z_CONFIG_SHARED_MEMORY_KEY, &result);
-      if (result == Z_OK) {
-        shm_enabled = shm_enabled_val == "true" ? true : false;
-      } else {
-        RMW_ZENOH_LOG_ERROR_NAMED(
-          "rmw_zenoh_cpp",
-          "Not able to get %s from the config file",
-          Z_CONFIG_SHARED_MEMORY_KEY);
-      }
+    std::string shm_enabled = config.value().get(Z_CONFIG_SHARED_MEMORY_KEY, &result);
+    if (result != Z_OK) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Not able to get %s from the config file",
+        Z_CONFIG_SHARED_MEMORY_KEY);
     }
+#endif
 
     // Initialize the zenoh session.
     session_ = std::make_shared<zenoh::Session>(
@@ -178,19 +175,20 @@ public:
       }
     }
 
-    // Initialize the shm subsystem if shared_memory is enabled in the config
-    if (shm_enabled) {
-      RMW_ZENOH_LOG_DEBUG_NAMED("rmw_zenoh_cpp", "SHM is enabled");
-
-      shm_ = std::make_optional(
-        rmw_zenoh_cpp::ShmContext(
-          rmw_zenoh_cpp::zenoh_shm_alloc_size(),
-          rmw_zenoh_cpp::zenoh_shm_message_size_threshold()
-      ));
-    } else {
-      RMW_ZENOH_LOG_DEBUG_NAMED("rmw_zenoh_cpp", "SHM is disabled");
+    // Initialize the shm manager if shared_memory is enabled in the config.
+    shm_provider_ = std::nullopt;
+#ifndef _MSC_VER
+    if (shm_enabled == "true") {
+      auto layout = zenoh::MemoryLayout(
+        SHM_BUFFER_SIZE_MB * 1024 * 1024,
+        zenoh::AllocAlignment({5}));
+      zenoh::PosixShmProvider provider(layout, &result);
+      if (result != Z_OK) {
+        throw std::runtime_error("Unable to create shm provider.");
+      }
+      shm_provider_ = std::move(provider);
     }
-
+#endif
     graph_guard_condition_ = std::make_unique<rmw_guard_condition_t>();
     graph_guard_condition_->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
     graph_guard_condition_->data = &guard_condition_data_;
@@ -273,10 +271,10 @@ public:
     return session_;
   }
 
-  std::optional<rmw_zenoh_cpp::ShmContext> & shm()
+  std::optional<zenoh::ShmProvider> & shm_provider()
   {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return shm_;
+    return shm_provider_;
   }
 
   rmw_guard_condition_t * graph_guard_condition()
@@ -409,9 +407,9 @@ private:
   std::string enclave_;
   // An owned session.
   std::shared_ptr<zenoh::Session> session_;
-  // An optional SHM context that is initialized of SHM is enabled in the
+  // An optional SHM manager that is initialized of SHM is enabled in the
   // zenoh session config.
-  std::optional<rmw_zenoh_cpp::ShmContext> shm_;
+  std::optional<zenoh::ShmProvider> shm_provider_;
   // Graph cache.
   std::shared_ptr<rmw_zenoh_cpp::GraphCache> graph_cache_;
   // ROS graph liveliness subscriber.
@@ -468,9 +466,9 @@ const std::shared_ptr<zenoh::Session> rmw_context_impl_s::session() const
 }
 
 ///=============================================================================
-std::optional<rmw_zenoh_cpp::ShmContext> & rmw_context_impl_s::shm()
+std::optional<zenoh::ShmProvider> & rmw_context_impl_s::shm_provider()
 {
-  return data_->shm();
+  return data_->shm_provider();
 }
 
 ///=============================================================================
