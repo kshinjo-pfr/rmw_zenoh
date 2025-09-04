@@ -24,6 +24,7 @@
 
 #include "graph_cache.hpp"
 #include "rmw_node_data.hpp"
+#include "zenoh_utils.hpp"
 
 #include "rmw/ret_types.h"
 #include "rmw/types.h"
@@ -50,11 +51,8 @@ public:
   // Loan the Zenoh session.
   const std::shared_ptr<zenoh::Session> session() const;
 
-  // Get a reference to the shm_provider.
-  // Note: This is not thread-safe.
-  // TODO(Yadunund): Remove this API and instead include a publish() API
-  // that handles the shm_provider once the context manages publishers.
-  std::optional<zenoh::ShmProvider> & shm_provider();
+  // Get an shm subsystem.
+  const std::shared_ptr<rmw_zenoh_cpp::ShmContext> shm() const;
 
   // Get the graph guard condition.
   rmw_guard_condition_t * graph_guard_condition();
@@ -73,6 +71,9 @@ public:
 
   /// Return a shared_ptr to the GraphCache stored in this context.
   std::shared_ptr<rmw_zenoh_cpp::GraphCache> graph_cache();
+
+  /// Return a shared_ptr to the Serialization buffer pool stored in this context.
+  std::shared_ptr<rmw_zenoh_cpp::BufferPool> serialization_buffer_pool();
 
   /// Create a NodeData and store it within this context. The NodeData can be
   /// retrieved using get_node().

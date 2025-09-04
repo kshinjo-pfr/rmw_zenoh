@@ -10,33 +10,35 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_vendor_package REQUIRED)
 
-# Disable default features and enable only the most useful ones. This reduces build time and footprint.
+# Add a set of usefull features that are not enabled by default in zenoh-c.
 # For a complete list of features see: https://github.com/eclipse-zenoh/zenoh/blob/main/zenoh/Cargo.toml
-# Note: We separate the two args needed for cargo with "$<SEMICOLON>" and not ";" as the
-# latter is a list separater in cmake and hence the string will be split into two
-# when expanded.
-set(ZENOHC_CARGO_FLAGS "--no-default-features$<SEMICOLON>--features=shared-memory zenoh/transport_compression zenoh/transport_tcp zenoh/transport_udp zenoh/transport_tls")
+# Note: the list of features are separated with whitespaces.
+# However, if you want to add other cargo build flags, use "$<SEMICOLON>" as separator and not ";" as the
+# latter is a list separater in cmake and hence the string will be split into two when expanded.
+set(ZENOHC_CARGO_FLAGS "--features=shared-memory zenoh/transport_serial")
 
-# Set VCS_VERSION to include latest changes from zenoh/zenoh-c/zenoh-cpp to benefit from:
-# - Fix a bug leading to invalid inapropriate "Unable to push non droppable network message" log and transport closure:
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1855
-# - Fix crash with highly chunked keys:
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1826
-# - Resolve issue with closing the Session in atexit:
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1632
-# - Change `Session::close()` implementation so it can be safely waited and awaited in `atexit``
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1632
-# - Add QoS overwrite interceptor allowing for instance a Router to be configured to change QoS on the fly
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1825
-# - Add link protocols as subject to interceptors (access_control, downsampling or qos overwrite):
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1850
-# - Add new non periodic last sample miss detection mechanism for Advanced Publisher:
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1861
-# - Improve tracing for better analysis on the system like rmw_zenoh
-#    - https://github.com/eclipse-zenoh/zenoh/pull/1844
+# Set VCS_VERSION to 1.5.0 commits of zenoh/zenoh-c/zenoh-cpp to benefit from:
+#   - Add CongestionControl::BlockFirst QoS
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2014
+#   - Add more options for messages selection to 'qos/network' config:
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2030
+#   - Add ZID subject property to access_control config:
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2015
+#   - Fix access control over UDP listen endpoints
+#      - https://github.com/eclipse-zenoh/zenoh/pull/1980
+#      - Performance improvements:
+#      - https://github.com/eclipse-zenoh/zenoh/pull/1988
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2025
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2035
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2046
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2047
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2053
+#      - https://github.com/eclipse-zenoh/zenoh/pull/2062
+#  - Fix build failure on Windows:
+#     - https://github.com/eclipse-zenoh/zenoh-c/pull/1079
 ament_vendor(zenoh_c_vendor
   VCS_URL https://github.com/eclipse-zenoh/zenoh-c.git
-  VCS_VERSION f60bbaba51417256b267f59f909a48eb99f1833b
+  VCS_VERSION 71af32739394bc3200aa1bea32206dc28216e04e
   CMAKE_ARGS
     "-DZENOHC_CARGO_FLAGS=${ZENOHC_CARGO_FLAGS}"
     "-DZENOHC_BUILD_WITH_UNSTABLE_API=TRUE"
@@ -48,7 +50,7 @@ ament_export_dependencies(zenohc)
 
 ament_vendor(zenoh_cpp_vendor
   VCS_URL https://github.com/eclipse-zenoh/zenoh-cpp
-  VCS_VERSION 868fdad0e7418e8f8cb96e94c89a3aed05905e63
+  VCS_VERSION d0eae207c6cfee8df9fb8622812a297ef9bfd18e
   CMAKE_ARGS
     -DZENOHCXX_ZENOHC=OFF
 )
