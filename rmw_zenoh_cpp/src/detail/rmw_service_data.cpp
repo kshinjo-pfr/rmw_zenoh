@@ -78,7 +78,7 @@ std::shared_ptr<ServiceData> ServiceData::make(
   // We remove the suffix when appending the type to the liveliness tokens for
   // better reusability within GraphCache.
   std::string service_type = response_type_support->get_name();
-  size_t suffix_substring_position = service_type.find("Response_");
+  size_t suffix_substring_position = service_type.rfind("Response_");
   if (std::string::npos != suffix_substring_position) {
     service_type = service_type.substr(0, suffix_substring_position);
   } else {
@@ -126,25 +126,27 @@ std::shared_ptr<ServiceData> ServiceData::make(
     return nullptr;
   }
 
+  zenoh::ZResult result;
+  std::string keyexpr_string = entity->topic_info()->topic_keyexpr_;
+  auto keyexpr = zenoh::KeyExpr(std::move(keyexpr_string), true, &result);
+  if (result != Z_OK) {
+    RMW_SET_ERROR_MSG("unable to create zenoh keyexpr.");
+    return nullptr;
+  }
+
   auto service_data = std::shared_ptr<ServiceData>(
     new ServiceData{
       node,
       rmw_service,
       std::move(entity),
       session,
+      std::move(keyexpr),
       request_members,
       response_members,
       std::move(request_type_support),
       std::move(response_type_support)
     });
 
-  zenoh::ZResult result;
-  service_data->keyexpr_ = service_data->entity_->topic_info()->topic_keyexpr_;
-  zenoh::KeyExpr service_ke(service_data->keyexpr_, true, &result);
-  if (result != Z_OK) {
-    RMW_SET_ERROR_MSG("unable to create zenoh keyexpr.");
-    return nullptr;
-  }
 
   zenoh::Session::QueryableOptions qable_options =
     zenoh::Session::QueryableOptions::create_default();
@@ -152,7 +154,7 @@ std::shared_ptr<ServiceData> ServiceData::make(
 
   std::weak_ptr<rmw_zenoh_cpp::ServiceData> data_wp = service_data;
   service_data->qable_ = session->declare_queryable(
-    service_ke,
+    service_data->keyexpr_,
     [data_wp](const zenoh::Query & query) {
       auto sub_data = data_wp.lock();
       if (sub_data == nullptr) {
@@ -194,6 +196,7 @@ ServiceData::ServiceData(
   const rmw_service_t * rmw_service,
   std::shared_ptr<liveliness::Entity> entity,
   std::shared_ptr<zenoh::Session> session,
+  zenoh::KeyExpr keyexpr,
   const void * request_type_support_impl,
   const void * response_type_support_impl,
   std::unique_ptr<RequestTypeSupport> request_type_support,
@@ -202,6 +205,7 @@ ServiceData::ServiceData(
   rmw_service_(rmw_service),
   entity_(std::move(entity)),
   sess_(std::move(session)),
+  keyexpr_(std::move(keyexpr)),
   request_type_support_impl_(request_type_support_impl),
   response_type_support_impl_(response_type_support_impl),
   request_type_support_(std::move(request_type_support)),
@@ -252,7 +256,7 @@ void ServiceData::add_new_query(std::unique_ptr<ZenohQuery> query)
       "Query queue depth of %ld reached, discarding oldest Query "
       "for service for %s",
       adapted_qos_profile.depth,
-      keyexpr_.c_str());
+      std::string(keyexpr_.as_string_view()).c_str());
     query_queue_.pop_front();
   }
   query_queue_.emplace_back(std::move(query));
@@ -449,13 +453,7 @@ rmw_ret_t ServiceData::send_response(
   zenoh::Bytes payload(std::move(raw_bytes));
 
   zenoh::ZResult result;
-  zenoh::KeyExpr service_ke(keyexpr_.c_str(), true, &result);
-  if (result != Z_OK) {
-    RMW_SET_ERROR_MSG("unable to create KeyExpr");
-    return RMW_RET_ERROR;
-  }
-
-  loaned_query.reply(service_ke, std::move(payload), std::move(options), &result);
+  loaned_query.reply(keyexpr_, std::move(payload), std::move(options), &result);
   if (result != Z_OK) {
     RMW_SET_ERROR_MSG("unable to reply");
     return RMW_RET_ERROR;
@@ -524,7 +522,7 @@ rmw_ret_t ServiceData::shutdown()
     if (result != Z_OK) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
-        "Unable to undeclare liveliness token");
+        "Unable to undeclare the liveliness token");
       return RMW_RET_ERROR;
     }
 
@@ -532,7 +530,7 @@ rmw_ret_t ServiceData::shutdown()
     if (result != Z_OK) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
-        "Unable to undeclare queryable");
+        "Unable to undeclare the queryable");
       return RMW_RET_ERROR;
     }
   }

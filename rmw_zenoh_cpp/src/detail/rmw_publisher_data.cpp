@@ -20,8 +20,10 @@
 #include <cinttypes>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <cstdint>
 
@@ -209,8 +211,7 @@ PublisherData::PublisherData(
 ///=============================================================================
 rmw_ret_t PublisherData::publish(
   const void * ros_message,
-  const std::optional<ShmContext> & shm
-)
+  const std::shared_ptr<ShmContext> shm)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   if (is_shutdown_) {
@@ -224,54 +225,65 @@ rmw_ret_t PublisherData::publish(
     type_support_impl_);
 
   // To store serialized message byte array.
-  char * msg_bytes = nullptr;
+  uint8_t * msg_bytes = nullptr;
 
-  std::optional<zenoh::ZShmMut> shmbuf = std::nullopt;
-
+  rmw_context_impl_s * context_impl =
+    static_cast<rmw_context_impl_s *>(rmw_node_->data);
+  if (context_impl == nullptr) {
+    RMW_SET_ERROR_MSG("Unable to cast rmw_node->data into rmw_context_impl_s.");
+    return RMW_RET_ERROR;
+  }
   rcutils_allocator_t * allocator = &rmw_node_->context->options.allocator;
 
+  // Optional shared memory buffer
+  std::optional<zenoh::ZShmMut> shm_buf = std::nullopt;
+  // Optional buffer reused for serialization from the buffer pool
+  std::optional<BufferPool::Buffer> pool_buf = std::nullopt;
+
   auto always_free_msg_bytes = rcpputils::make_scope_exit(
-    [&msg_bytes, allocator, &shmbuf]() {
-      if (msg_bytes && !shmbuf.has_value()) {
-        allocator->deallocate(msg_bytes, allocator->state);
+    [&msg_bytes, allocator, &shm_buf, &pool_buf]() {
+      if (!msg_bytes || shm_buf.has_value() || (pool_buf.has_value() && pool_buf.value().data)) {
+        return;
       }
+      allocator->deallocate(msg_bytes, allocator->state);
     });
 
   // Get memory from SHM buffer if available.
-  if (shm.has_value() && max_data_length >= shm.value().msgsize_threshold) {
+  if (shm && max_data_length >= shm->msgsize_threshold) {
     RMW_ZENOH_LOG_DEBUG_NAMED("rmw_zenoh_cpp", "SHM is enabled.");
 
-    auto & provider = shm.value().shm_provider;
-
-    // TODO(yellowhatter): SHM, use alignment based on msgsize_threshold
-    auto alloc_result = provider.alloc_gc_defrag(
-      max_data_length,
-      zenoh::AllocAlignment({0}));
+    auto alloc_result = shm->shm_provider.alloc_gc_defrag(max_data_length);
 
     if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
       auto && buf = std::get<zenoh::ZShmMut>(std::move(alloc_result));
-      msg_bytes = reinterpret_cast<char *>(buf.data());
-      shmbuf = std::make_optional(std::move(buf));
+      msg_bytes = reinterpret_cast<uint8_t *>(buf.data());
+      shm_buf = std::make_optional(std::move(buf));
     } else {
       // Print a warning and revert to regular allocation
       RMW_ZENOH_LOG_DEBUG_NAMED(
         "rmw_zenoh_cpp", "Failed to allocate a SHM buffer, fallback to non-SHM");
-
-      // TODO(yellowhatter): split the whole publish method onto shm and non-shm versions
-      // Get memory from the allocator.
-      msg_bytes = static_cast<char *>(allocator->allocate(max_data_length, allocator->state));
-      RMW_CHECK_FOR_NULL_WITH_MSG(
-        msg_bytes, "bytes for message is null", return RMW_RET_BAD_ALLOC);
     }
-  } else {
-    // Get memory from the allocator.
-    msg_bytes = static_cast<char *>(allocator->allocate(max_data_length, allocator->state));
-    RMW_CHECK_FOR_NULL_WITH_MSG(
-      msg_bytes, "bytes for message is null", return RMW_RET_BAD_ALLOC);
   }
 
+  if (!shm_buf.has_value()) {
+    // Try to get memory from the serialization buffer pool.
+    pool_buf = context_impl->serialization_buffer_pool()->allocate(max_data_length);
+    if (pool_buf.has_value() && pool_buf.value().data) {
+      msg_bytes = pool_buf->data;
+    } else {
+      void * data = allocator->allocate(max_data_length, allocator->state);
+      RMW_CHECK_FOR_NULL_WITH_MSG(
+        data, "failed to allocate serialization buffer", return RMW_RET_BAD_ALLOC);
+      msg_bytes = static_cast<uint8_t *>(data);
+    }
+  }
+
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    msg_bytes, "bytes for message is null", return RMW_RET_BAD_ALLOC);
+
+
   // Object that manages the raw buffer
-  eprosima::fastcdr::FastBuffer fastbuffer(msg_bytes, max_data_length);
+  eprosima::fastcdr::FastBuffer fastbuffer(reinterpret_cast<char *>(msg_bytes), max_data_length);
 
   // Object that serializes the data
   rmw_zenoh_cpp::Cdr ser(fastbuffer);
@@ -295,11 +307,23 @@ rmw_ret_t PublisherData::publish(
   opts.put_options.attachment = rmw_zenoh_cpp::AttachmentData(
     sequence_number_++, source_timestamp, entity_->copy_gid()).serialize_to_zbytes();
 
-  auto payload = shmbuf.has_value() ? zenoh::Bytes(std::move(*shmbuf)) :
-    zenoh::Bytes(
-    std::vector<uint8_t>(
+  zenoh::Bytes payload;
+  if (shm_buf.has_value()) {
+    payload = zenoh::Bytes(std::move(*shm_buf));
+  } else if (pool_buf.has_value() && pool_buf.value().data) {
+    auto deleter = [buffer_pool = context_impl->serialization_buffer_pool(),
+        buffer = pool_buf](uint8_t *){
+        buffer_pool->deallocate(buffer.value());
+      };
+    payload = zenoh::Bytes(msg_bytes, data_length, deleter);
+  } else {
+    std::vector<uint8_t> raw_data(
       reinterpret_cast<const uint8_t *>(msg_bytes),
-      reinterpret_cast<const uint8_t *>(msg_bytes) + data_length));
+      reinterpret_cast<const uint8_t *>(msg_bytes) + data_length);
+    payload = zenoh::Bytes(std::move(raw_data));
+  }
+  // The delete responsibility has been handed over to zenoh::Bytes now
+  always_free_msg_bytes.cancel();
 
   TRACETOOLS_TRACEPOINT(
     rmw_publish, static_cast<const void *>(rmw_publisher_), ros_message, source_timestamp);
@@ -321,7 +345,7 @@ rmw_ret_t PublisherData::publish(
 ///=============================================================================
 rmw_ret_t PublisherData::publish_serialized_message(
   const rmw_serialized_message_t * serialized_message,
-  const std::optional<ShmContext> & shm)
+  const std::shared_ptr<ShmContext> shm)
 {
   eprosima::fastcdr::FastBuffer buffer(
     reinterpret_cast<char *>(serialized_message->buffer), serialized_message->buffer_length);
@@ -344,13 +368,10 @@ rmw_ret_t PublisherData::publish_serialized_message(
     sequence_number_++, source_timestamp, entity_->copy_gid()).serialize_to_zbytes();
 
   // Get memory from SHM buffer if available.
-  if (shm.has_value() && data_length >= shm.value().msgsize_threshold) {
+  if (shm && data_length >= shm->msgsize_threshold) {
     RMW_ZENOH_LOG_DEBUG_NAMED("rmw_zenoh_cpp", "SHM is enabled.");
 
-    auto & provider = shm.value().shm_provider;
-
-    // TODO(yellowhatter): SHM, use alignment based on msgsize_threshold
-    auto alloc_result = provider.alloc_gc_defrag_blocking(data_length, zenoh::AllocAlignment({0}));
+    auto alloc_result = shm->shm_provider.alloc_gc_defrag(data_length);
 
     if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
       auto && buf = std::get<zenoh::ZShmMut>(std::move(alloc_result));
@@ -469,14 +490,14 @@ rmw_ret_t PublisherData::shutdown()
   if (result != Z_OK) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Unable to undeclare liveliness token");
+      "Unable to undeclare the liveliness token");
     return RMW_RET_ERROR;
   }
   std::move(pub_).undeclare(&result);
   if (result != Z_OK) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Unable to undeclare publisher");
+      "Unable to undeclare the publisher");
     return RMW_RET_ERROR;
   }
 
