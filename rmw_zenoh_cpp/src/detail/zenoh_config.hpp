@@ -80,6 +80,16 @@ size_t zenoh_shm_alloc_size();
 ///   - Else value of environemnt variable is returned.
 /// @return The amount of shared memory to be pre-allocated for Zenoh SHM operation
 size_t zenoh_shm_message_size_threshold();
+
+///=============================================================================
+/// Get the minimum query queue depth for service servers based on the environment
+/// variable ZENOH_SERVICE_QUERY_QUEUE_DEPTH.
+/// @details The behavior is as follows:
+///   - If not set or <= 0, the default value of 256 is returned.
+///   - Else value of environment variable is returned.
+/// @return The minimum query queue depth for service servers. The actual depth
+///   used is the maximum of this value and the QoS profile depth.
+size_t zenoh_service_query_queue_depth();
 }  // namespace rmw_zenoh_cpp
 
 #endif  // DETAIL__ZENOH_CONFIG_HPP_

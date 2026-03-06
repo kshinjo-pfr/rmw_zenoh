@@ -220,4 +220,30 @@ size_t zenoh_shm_message_size_threshold()
 
   return zenoh_shm_message_size_threshold_default;
 }
+
+///=============================================================================
+static const char * zenoh_service_query_queue_depth_envar =
+  "ZENOH_SERVICE_QUERY_QUEUE_DEPTH";
+static const size_t zenoh_service_query_queue_depth_default = 256;
+
+size_t zenoh_service_query_queue_depth()
+{
+  const char * envar_value;
+
+  if (NULL != rcutils_get_env(zenoh_service_query_queue_depth_envar, &envar_value)) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp", "Envar %s cannot be read. Report this bug.",
+      zenoh_service_query_queue_depth_envar);
+    return zenoh_service_query_queue_depth_default;
+  }
+
+  if (envar_value[0] != '\0') {
+    const auto read_value = std::strtoull(envar_value, nullptr, 10);
+    if (read_value > 0) {
+      return read_value;
+    }
+  }
+
+  return zenoh_service_query_queue_depth_default;
+}
 }  // namespace rmw_zenoh_cpp

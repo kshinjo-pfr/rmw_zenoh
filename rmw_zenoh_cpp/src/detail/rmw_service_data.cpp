@@ -16,6 +16,7 @@
 
 #include <fastcdr/FastBuffer.h>
 
+#include <algorithm>
 #include <array>
 #include <cinttypes>
 #include <memory>
@@ -33,6 +34,7 @@
 #include "message_type_support.hpp"
 #include "logging_macros.hpp"
 #include "qos.hpp"
+#include "zenoh_config.hpp"
 
 #include "rcpputils/scope_exit.hpp"
 
@@ -247,16 +249,22 @@ void ServiceData::add_new_query(std::unique_ptr<ZenohQuery> query)
   }
   const rmw_qos_profile_t adapted_qos_profile =
     entity_->topic_info().value().qos_;
+  const size_t effective_depth = std::max(
+    static_cast<size_t>(adapted_qos_profile.depth),
+    zenoh_service_query_queue_depth());
   if (adapted_qos_profile.history != RMW_QOS_POLICY_HISTORY_KEEP_ALL &&
-    query_queue_.size() >= adapted_qos_profile.depth)
+    query_queue_.size() >= effective_depth)
   {
-    // Log warning if message is discarded due to hitting the queue depth
+    // Log warning if message is discarded due to hitting the queue depth.
+    // When a query is discarded here, its corresponding client will never receive a response
+    // because the query is dropped before being stored in sequence_to_query_map_. This causes
+    // the client to wait until the query times out.
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Query queue depth of %ld reached, discarding oldest Query "
-      "for service for %s",
-      adapted_qos_profile.depth,
-      std::string(keyexpr_.as_string_view()).c_str());
+      "Query queue depth of %zu reached, discarding oldest Query "
+      "for service '%s'. The client for the discarded query will not receive a response.",
+      effective_depth,
+      entity_->topic_info().value().name_.c_str());
     query_queue_.pop_front();
   }
   query_queue_.emplace_back(std::move(query));
@@ -389,14 +397,22 @@ rmw_ret_t ServiceData::send_response(
   const size_t hash = hash_gid(writer_guid);
   std::unordered_map<size_t, SequenceToQuery>::iterator it = sequence_to_query_map_.find(hash);
   if (it == sequence_to_query_map_.end()) {
-    // If there is no data associated with this request, the higher layers of
-    // ROS 2 seem to expect that we just silently return with no work.
+    RMW_ZENOH_LOG_WARN_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to send response for service '%s': no query data found for client GID hash %zu. "
+      "This may indicate that the query was discarded due to the query queue being full.",
+      entity_->topic_info().value().name_.c_str(),
+      hash);
     return RMW_RET_OK;
   }
   SequenceToQuery::iterator query_it = it->second.find(request_id->sequence_number);
   if (query_it == it->second.end()) {
-    // If there is no data associated with this request, the higher layers of
-    // ROS 2 seem to expect that we just silently return with no work.
+    RMW_ZENOH_LOG_WARN_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to send response for service '%s': no query data found for sequence number %ld. "
+      "This may indicate that the query was discarded due to the query queue being full.",
+      entity_->topic_info().value().name_.c_str(),
+      request_id->sequence_number);
     return RMW_RET_OK;
   }
   std::unique_ptr<ZenohQuery> query = std::move(query_it->second);
